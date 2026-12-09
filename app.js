@@ -11,6 +11,10 @@
   var MESSAGE_PRONUNCIATIONS = 'english-lab-shadow-pronunciations';
   var AUTO_ADVANCE_SCORE = .95;
   var AUTO_ADVANCE_STORAGE = 'english-lab-shadow-auto-advance';
+  var RESUME_STORAGE = 'english-lab-shadow-resume';
+  // iPhone/iPad chỉ cho MỘT lượt nghe dùng được mỗi lần tải trang: từ lượt 2 micro mở nhưng thu toàn im lặng
+  // (chẩn đoán thật: "mic✓ âm✗ giọng✗ · lượt 9"). Nên trước mỗi lượt mới, trang tự tải lại rồi quay về đúng câu.
+  var FRESH_PAGE_PER_TURN = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   var params = new URLSearchParams(location.hash.replace(/^#/, ''));
   var session = params.get('session') || '';
   var returnOrigin = validOrigin(params.get('returnOrigin'));
@@ -23,7 +27,8 @@
   var retryTimer = null;
   var stopTimer = null;
   var sessionNo = 0;        // chẩn đoán: lượt nghe thứ mấy trong trang (iPhone hay hỏng từ lượt 2)
-  var prevRec = null;       // chẩn đoán: lượt trước đã báo kết thúc chưa lúc mở lượt mới     // trần chờ trình duyệt trả câu cuối sau khi người dùng bấm dừng
+  var prevRec = null;
+  var lessonRaw = null;       // chẩn đoán: lượt trước đã báo kết thúc chưa lúc mở lượt mới     // trần chờ trình duyệt trả câu cuối sau khi người dùng bấm dừng
   var results = {};
   var passed = {};
   var pronunciations = {};
@@ -326,6 +331,22 @@
     return messages[code] || 'Không thể nhận dạng giọng nói lúc này. Hãy thử lại.';
   }
 
+  function reloadForFreshMic(index, retrying) {
+    if (!FRESH_PAGE_PER_TURN || !sessionNo || !session || !lessonRaw) return false;
+    try {
+      sessionStorage.setItem(RESUME_STORAGE, JSON.stringify({
+        session: session, raw: lessonRaw, index: index, retrying: !!retrying,
+        results: results, passed: passed, ts: Date.now()
+      }));
+    } catch (e) { return false; }
+    stopRecognition();
+    stopAudio();
+    el.record.disabled = true;
+    setStatus('Đang làm mới micro…', 'iPhone cần tải lại trang trước mỗi lượt nói.', false);
+    location.reload();
+    return true;
+  }
+
   function stopRecognition() {
     clearTimeout(retryTimer);
     retryTimer = null;
@@ -376,6 +397,7 @@
       }, 1200);
       return;
     }
+    if (reloadForFreshMic(currentIndex, true)) return;
     if (retryPending) {
       // Đang chờ bật lại micro mà người dùng bấm dừng → huỷ, không mở lượt nghe mới
       setStatus('Sẵn sàng thử lại', 'Bấm micro rồi đọc câu.', false);
@@ -501,6 +523,7 @@
 
   function retry() {
     clearTimeout(advanceTimer);
+    if (reloadForFreshMic(currentIndex, true)) return;
     el.result.hidden = true;
     el.recorder.hidden = false;
     el.sendStatus.textContent = '';
@@ -533,6 +556,7 @@
     if (!lesson) return;
     if (index < 0) index = 0;
     if (index >= lesson.lines.length) { finishSession(); return; }
+    if (reloadForFreshMic(index, false)) return;
     currentIndex = index;
     renderLine();
   }
@@ -659,6 +683,7 @@
   }
 
   function startLesson(rawLesson) {
+    lessonRaw = rawLesson;
     lesson = safeLesson(rawLesson);
     if (!lesson) {
       showConnectionError('Bài học không có câu hợp lệ để luyện.');
@@ -749,7 +774,15 @@
   });
 
   el.empty.hidden = false;
-  if (session && returnOrigin && window.opener) {
+  var resume = null;
+  try { resume = JSON.parse(sessionStorage.getItem(RESUME_STORAGE) || 'null'); sessionStorage.removeItem(RESUME_STORAGE); } catch (e) {}
+  if (resume && session && resume.session === session && Date.now() - resume.ts < 30 * 60000) {
+    // Vừa tự tải lại để làm mới micro (iPhone): quay về đúng câu, giữ điểm các câu đã luyện
+    results = resume.results || {};
+    passed = resume.passed || {};
+    startLesson(Object.assign({}, resume.raw, { startIndex: resume.index }));
+    if (resume.retrying) retry();
+  } else if (session && returnOrigin && window.opener) {
     sendToGas({ type: MESSAGE_READY });
     connectionTimer = setTimeout(function () {
       if (!lesson) showConnectionError('Kết nối với English Lab đã hết thời gian chờ.');
