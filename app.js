@@ -21,7 +21,9 @@
   var userStopped = false;
   var samplePlayedAt = 0;   // chẩn đoán: iPhone có thể mất micro sau khi vừa phát audio mẫu
   var retryTimer = null;
-  var stopTimer = null;     // trần chờ trình duyệt trả câu cuối sau khi người dùng bấm dừng
+  var stopTimer = null;
+  var sessionNo = 0;        // chẩn đoán: lượt nghe thứ mấy trong trang (iPhone hay hỏng từ lượt 2)
+  var prevRec = null;       // chẩn đoán: lượt trước đã báo kết thúc chưa lúc mở lượt mới     // trần chờ trình duyệt trả câu cuối sau khi người dùng bấm dừng
   var results = {};
   var passed = {};
   var pronunciations = {};
@@ -329,9 +331,12 @@
     retryTimer = null;
     clearTimeout(stopTimer);
     if (!recognition) return;
+    // Lượt cũ phải chết hẳn: sự kiện báo muộn của nó (iPhone hay báo aborted/end trễ) không được chen vào lượt sau
+    recognition.dead = true;
+    // Lượt đã chấm xong thì để trình duyệt tự đóng; abort() thêm lần nữa trên WebKit có thể kéo hỏng lượt kế tiếp
+    if (!recognitionFinished) try { recognition.abort(); } catch (e) {}
     recognitionFinished = true;
     el.record.disabled = false;
-    try { recognition.abort(); } catch (e) {}
     recognition = null;
     el.recorder.classList.remove('listening');
   }
@@ -360,9 +365,14 @@
       setStatus('Đang chấm…', 'Đang lấy trọn câu bạn vừa nói.', false);
       el.record.disabled = true;
       try { stopping.stop(); } catch (e) {}
+      // Đã có chữ thì chấm sau 1,2s; chưa có chữ nào thì đợi bản chốt lâu hơn (tới 3,5s) rồi mới báo
       stopTimer = setTimeout(function () {
         if (recognition !== stopping || recognitionFinished) return;
-        stopping.finishNow();
+        if (stopping.hasText()) { stopping.finishNow(); return; }
+        stopTimer = setTimeout(function () {
+          if (recognition !== stopping || recognitionFinished) return;
+          stopping.finishNow();
+        }, 2300);
       }, 1200);
       return;
     }
@@ -376,7 +386,10 @@
     recognitionFinished = false;
     userStopped = false;
     var startedAt = Date.now();
+    var prevEnded = !prevRec || prevRec.ended ? '' : ' · lượt trước chưa đóng';
+    sessionNo++;
     var rec = recognition = new SpeechRecognition();
+    prevRec = rec;
     // Chẩn đoán: micro có mở không (audio), có thu được âm không (sound), có nhận ra giọng không (speech)
     var got = { audio: false, sound: false, speech: false };
     recognition.onaudiostart = function () { got.audio = true; };
@@ -389,6 +402,17 @@
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
     var heardSoFar = '';
+    rec.hasText = function () { return !!heardSoFar; };
+    var mark = function (ok) { return ok ? '✓' : '✗'; };
+    // Mã chẩn đoán gắn vào mọi lời báo lỗi, để biết iPhone hỏng ở khâu nào
+    var diag = function (code) {
+      var secs = (Date.now() - startedAt) / 1000;
+      var sinceSample = samplePlayedAt ? Math.round((startedAt - samplePlayedAt) / 1000) : -1;
+      return ' (mã lỗi: ' + code + ' · ' + secs.toFixed(1) + 's · lượt ' + sessionNo
+        + (userStopped ? ' · đã bấm dừng' : '') + (attempt ? ' · đã thử lại' : '') + prevEnded
+        + ' · mic' + mark(got.audio) + ' âm' + mark(got.sound) + ' giọng' + mark(got.speech)
+        + (sinceSample >= 0 && sinceSample < 120 ? ' · phát mẫu ' + sinceSample + 's trước' : ' · chưa phát mẫu') + ')';
+    };
     var settle = function () {
       if (rec.dead || recognitionFinished || !heardSoFar) return false;
       showResult(heardSoFar);
@@ -400,7 +424,7 @@
       if (!settle()) {
         recognitionFinished = true;
         el.record.disabled = false;
-        setStatus('Chưa ghi nhận được câu nói', 'Chưa nghe được chữ nào trước khi bạn bấm dừng. Đọc to, đọc hết câu rồi mới bấm dừng.', false);
+        setStatus('Chưa ghi nhận được câu nói', 'Chưa nghe được chữ nào trước khi bạn bấm dừng. Đọc to, đọc hết câu rồi mới bấm dừng.' + diag('không phản hồi'), false);
       }
       rec.dead = true;
       if (recognition === rec) recognition = null;
@@ -438,20 +462,16 @@
       var hint = userStopped && event.error === 'aborted'
         ? 'Chưa nghe được chữ nào trước khi bạn bấm dừng. Đọc to, đọc hết câu rồi mới bấm dừng.'
         : errorMessage(event.error);
-      var mark = function (ok) { return ok ? '✓' : '✗'; };
-      var sinceSample = samplePlayedAt ? Math.round((startedAt - samplePlayedAt) / 1000) : -1;
-      setStatus('Chưa ghi nhận được câu nói', hint + ' (mã lỗi: ' + event.error + ' · ' + secs.toFixed(1) + 's'
-        + (userStopped ? ' · đã bấm dừng' : '') + (attempt ? ' · đã thử lại' : '')
-        + ' · mic' + mark(got.audio) + ' âm' + mark(got.sound) + ' giọng' + mark(got.speech)
-        + (sinceSample >= 0 && sinceSample < 120 ? ' · phát mẫu ' + sinceSample + 's trước' : ' · chưa phát mẫu') + ')', false);
+      setStatus('Chưa ghi nhận được câu nói', hint + diag(event.error), false);
     };
     recognition.onend = function () {
+      rec.ended = true;
       if (rec.dead) return;
       if (recognition === rec) recognition = null;
       if (settle()) return;
       clearTimeout(stopTimer);
       el.record.disabled = false;
-      if (!recognitionFinished) setStatus('Chưa nghe trọn câu', 'Bấm micro và đọc lại một lần nữa.', false);
+      if (!recognitionFinished) setStatus('Chưa nghe trọn câu', 'Bấm micro và đọc lại một lần nữa.' + diag('end'), false);
     };
     try {
       recognition.start();
