@@ -21,6 +21,7 @@
   var userStopped = false;
   var samplePlayedAt = 0;   // chẩn đoán: iPhone có thể mất micro sau khi vừa phát audio mẫu
   var retryTimer = null;
+  var stopTimer = null;     // trần chờ trình duyệt trả câu cuối sau khi người dùng bấm dừng
   var results = {};
   var passed = {};
   var pronunciations = {};
@@ -325,8 +326,11 @@
 
   function stopRecognition() {
     clearTimeout(retryTimer);
+    retryTimer = null;
+    clearTimeout(stopTimer);
     if (!recognition) return;
     recognitionFinished = true;
+    el.record.disabled = false;
     try { recognition.abort(); } catch (e) {}
     recognition = null;
     el.recorder.classList.remove('listening');
@@ -334,7 +338,9 @@
 
   function startRecognition(retry) {
     var attempt = retry === true ? 1 : 0;   // lượt bấm nút truyền vào Event → 0
+    var retryPending = !!retryTimer && !attempt;
     clearTimeout(retryTimer);
+    retryTimer = null;
     var SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!window.isSecureContext) {
       setStatus('Trang chưa chạy qua HTTPS', 'Micro chỉ hoạt động trên kết nối an toàn.', false);
@@ -346,11 +352,27 @@
       return;
     }
     if (recognition) {
+      // Bấm "Dừng và chấm": người dùng đã nói xong → luôn chấm, không phó mặc cho trình duyệt.
+      // iPhone hay vứt câu cuối khi stop() (báo aborted hoặc im luôn), nên chỉ đợi tối đa 1,2s để lấy bản chốt.
+      if (userStopped) return;
       userStopped = true;
-      try { recognition.stop(); } catch (e) {}
+      var stopping = recognition;
+      setStatus('Đang chấm…', 'Đang lấy trọn câu bạn vừa nói.', false);
+      el.record.disabled = true;
+      try { stopping.stop(); } catch (e) {}
+      stopTimer = setTimeout(function () {
+        if (recognition !== stopping || recognitionFinished) return;
+        stopping.finishNow();
+      }, 1200);
+      return;
+    }
+    if (retryPending) {
+      // Đang chờ bật lại micro mà người dùng bấm dừng → huỷ, không mở lượt nghe mới
+      setStatus('Sẵn sàng thử lại', 'Bấm micro rồi đọc câu.', false);
       return;
     }
     stopAudio();
+    el.record.disabled = false;
     recognitionFinished = false;
     userStopped = false;
     var startedAt = Date.now();
@@ -372,22 +394,37 @@
       showResult(heardSoFar);
       return true;
     };
+    // Trình duyệt không trả gì sau khi bấm dừng: chấm bằng chữ đã nghe, hoặc báo chưa nghe được chữ nào
+    rec.finishNow = function () {
+      if (rec.dead || recognitionFinished) return;
+      if (!settle()) {
+        recognitionFinished = true;
+        el.record.disabled = false;
+        setStatus('Chưa ghi nhận được câu nói', 'Chưa nghe được chữ nào trước khi bạn bấm dừng. Đọc to, đọc hết câu rồi mới bấm dừng.', false);
+      }
+      rec.dead = true;
+      if (recognition === rec) recognition = null;
+      try { rec.abort(); } catch (e) {}
+    };
     recognition.onstart = function () {
-      setStatus('Đang nghe bạn nói…', 'Đọc hết câu, hệ thống sẽ tự chấm khi bạn dừng.', true);
+      setStatus('Đang nghe bạn nói…', 'Đọc hết câu rồi ngừng nói để tự chấm, hoặc bấm “Dừng và chấm”.', true);
     };
     recognition.onresult = function (event) {
       if (rec.dead) return;
-      var text = '', isFinal = true;
+      var parts = [], isFinal = true;
       for (var i = 0; i < event.results.length; i++) {
-        text += String(event.results[i][0] && event.results[i][0].transcript || '');
+        parts.push(String(event.results[i][0] && event.results[i][0].transcript || '').trim());
         if (!event.results[i].isFinal) isFinal = false;
       }
-      text = text.trim();
-      if (text.length >= heardSoFar.length) heardSoFar = text;
+      var text = parts.join(' ').replace(/\s+/g, ' ').trim();
+      // Bản chốt (final) luôn được dùng, kể cả khi ngắn hơn bản tạm — trình duyệt đã sửa lại chữ
+      if (text && (isFinal || text.length >= heardSoFar.length)) heardSoFar = text;
       if (isFinal && heardSoFar && !recognitionFinished) showResult(heardSoFar);
     };
     recognition.onerror = function (event) {
       if (rec.dead || settle() || recognitionFinished) return;
+      clearTimeout(stopTimer);
+      el.record.disabled = false;
       var secs = (Date.now() - startedAt) / 1000;
       // iPhone hay huỷ lượt nghe ngay khi loa vừa phát audio mẫu → tự bật lại micro một lần
       if (event.error === 'aborted' && !userStopped && !attempt && secs < 2) {
@@ -412,6 +449,8 @@
       if (rec.dead) return;
       if (recognition === rec) recognition = null;
       if (settle()) return;
+      clearTimeout(stopTimer);
+      el.record.disabled = false;
       if (!recognitionFinished) setStatus('Chưa nghe trọn câu', 'Bấm micro và đọc lại một lần nữa.', false);
     };
     try {
@@ -426,6 +465,8 @@
     var result = compare(currentLine().text, heard);
     result.heard = heard;
     recognitionFinished = true;
+    clearTimeout(stopTimer);
+    el.record.disabled = false;
     results[currentIndex] = result;
     if (result.score >= .8) passed[currentIndex] = true;
     el.recorder.classList.remove('listening');
