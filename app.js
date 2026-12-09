@@ -9,9 +9,14 @@
   var MESSAGE_FINISH = 'english-lab-shadow-finish';
   var MESSAGE_LOOKUP = 'english-lab-shadow-pronunciation-lookup';
   var MESSAGE_PRONUNCIATIONS = 'english-lab-shadow-pronunciations';
+  var MESSAGE_TRANSCRIBE = 'english-lab-shadow-transcribe';
+  var MESSAGE_TRANSCRIPT = 'english-lab-shadow-transcript';
   var AUTO_ADVANCE_SCORE = .95;
   var AUTO_ADVANCE_STORAGE = 'english-lab-shadow-auto-advance';
   var params = new URLSearchParams(location.hash.replace(/^#/, ''));
+  // iPhone/iPad: nhận dạng giọng nói của trình duyệt chỉ chạy 1 lần mỗi tab (Safari lẫn Chrome; từ lượt 2 micro
+  // mở nhưng thu toàn im lặng, tải lại trang cũng không gỡ). Nên tự thu âm rồi nhờ English Lab (Gemini) chép thành chữ.
+  var IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   var session = params.get('session') || '';
   var returnOrigin = validOrigin(params.get('returnOrigin'));
   var lesson = null;
@@ -22,6 +27,9 @@
   var samplePlayedAt = 0;   // chẩn đoán: iPhone có thể mất micro sau khi vừa phát audio mẫu
   var retryTimer = null;
   var stopTimer = null;
+  var recording = null;     // iPhone: lượt thu âm đang chạy
+  var transcribeWait = {};  // iPhone: đoạn ghi âm đang chờ English Lab chép thành chữ
+  var transcribeSeq = 0;
   var sessionNo = 0;        // chẩn đoán: lượt nghe thứ mấy trong trang (iPhone hay hỏng từ lượt 2)
   var prevRec = null;       // chẩn đoán: lượt trước đã báo kết thúc chưa lúc mở lượt mới     // trần chờ trình duyệt trả câu cuối sau khi người dùng bấm dừng
   var results = {};
@@ -330,6 +338,8 @@
     clearTimeout(retryTimer);
     retryTimer = null;
     clearTimeout(stopTimer);
+    if (recording) { cleanupRecording(recording); recording = null; el.recorder.classList.remove('listening'); }
+    if (transcribeWait.id) { clearTimeout(transcribeWait.timer); transcribeWait = {}; el.record.disabled = false; }
     if (!recognition) return;
     // Lượt cũ phải chết hẳn: sự kiện báo muộn của nó (iPhone hay báo aborted/end trễ) không được chen vào lượt sau
     recognition.dead = true;
@@ -339,6 +349,124 @@
     el.record.disabled = false;
     recognition = null;
     el.recorder.classList.remove('listening');
+  }
+
+  function useRecorder() {
+    return IS_IOS && !!session && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+      && !!(window.AudioContext || window.webkitAudioContext);
+  }
+
+  function cleanupRecording(turn) {
+    try { if (turn.node) { turn.node.onaudioprocess = null; turn.node.disconnect(); } } catch (e) {}
+    try { if (turn.stream) turn.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    try { if (turn.ctx && turn.ctx.state !== 'closed') turn.ctx.close(); } catch (e) {}
+  }
+
+  function toggleRecording() {
+    if (recording) { finishRecording('bấm dừng'); return; }
+    if (transcribeWait.id) return;
+    stopAudio();
+    clearTimeout(advanceTimer);
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    var turn = recording = { chunks: [], frames: 0, speechFrames: 0, silentMs: 0, peak: 0, floor: 0, startedAt: Date.now(), index: currentIndex };
+    turn.ctx = new Ctx();   // tạo ngay trong lúc chạm để iPhone cho chạy âm thanh
+    try { turn.ctx.resume(); } catch (e) {}
+    setStatus('Đang mở micro…', 'Cho phép micro nếu iPhone hỏi.', true);
+    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }).then(function (stream) {
+      if (recording !== turn) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+      turn.stream = stream;
+      turn.startedAt = Date.now();
+      var source = turn.ctx.createMediaStreamSource(stream);
+      turn.node = turn.ctx.createScriptProcessor(4096, 1, 1);
+      turn.node.onaudioprocess = function (event) { onRecordFrame(turn, event.inputBuffer.getChannelData(0)); };
+      source.connect(turn.node);
+      turn.node.connect(turn.ctx.destination);   // phải nối ra loa thì ScriptProcessor mới chạy; đầu ra để trống nên không vọng tiếng
+      setStatus('Đang nghe bạn nói…', 'Đọc hết câu rồi ngừng nói để tự chấm, hoặc bấm “Dừng và chấm”.', true);
+    }).catch(function (err) {
+      if (recording !== turn) return;
+      cleanupRecording(turn);
+      recording = null;
+      var name = err && err.name || String(err);
+      setStatus('Không mở được micro', (name === 'NotAllowedError'
+        ? 'Micro đang bị chặn. Hãy cho phép micro cho trang này trong cài đặt trình duyệt rồi thử lại.'
+        : 'Đóng các ứng dụng đang dùng micro rồi thử lại.') + ' (mã lỗi: ' + name + ')', false);
+    });
+  }
+
+  // Tự dừng khi đã nghe giọng rồi im ~1,4s (giống nhận dạng của trình duyệt); 9s chưa nghe gì hoặc quá 30s cũng dừng
+  function onRecordFrame(turn, data) {
+    if (recording !== turn) return;
+    turn.chunks.push(new Float32Array(data));
+    var sum = 0;
+    for (var i = 0; i < data.length; i++) sum += data[i] * data[i];
+    var rms = Math.sqrt(sum / data.length);
+    if (rms > turn.peak) turn.peak = rms;
+    turn.frames++;
+    if (turn.frames <= 3) { turn.floor = Math.max(turn.floor, rms); return; }
+    var threshold = Math.max(.02, Math.min(turn.floor * 2.5, .08));
+    if (rms > threshold) { turn.speechFrames++; turn.silentMs = 0; }
+    else if (turn.speechFrames >= 3) turn.silentMs += data.length / turn.ctx.sampleRate * 1000;
+    var elapsed = Date.now() - turn.startedAt;
+    if (turn.speechFrames >= 3 && turn.silentMs >= 1400) finishRecording('tự dừng');
+    else if (turn.speechFrames < 3 && elapsed > 9000) finishRecording('không nghe thấy');
+    else if (elapsed > 30000) finishRecording('quá 30s');
+  }
+
+  function finishRecording(reason) {
+    var turn = recording;
+    if (!turn) return;
+    recording = null;
+    var rate = turn.ctx.sampleRate;
+    cleanupRecording(turn);
+    el.recorder.classList.remove('listening');
+    var diag = ' (' + reason + ' · ' + ((Date.now() - turn.startedAt) / 1000).toFixed(1) + 's · âm lượng đỉnh ' + turn.peak.toFixed(3) + ')';
+    if (turn.speechFrames < 3) {
+      setStatus('Chưa nghe thấy giọng nói', 'Micro không bắt được tiếng nói. Đưa máy gần miệng hơn, đọc to rồi thử lại.' + diag, false);
+      return;
+    }
+    var id = 'tr' + (++transcribeSeq) + '-' + Date.now();
+    var payload = encodeWav(turn.chunks, rate, 16000);
+    el.record.disabled = true;
+    setStatus('Đang chấm…', 'AI đang nghe lại câu bạn vừa nói.', false);
+    transcribeWait = {
+      id: id, index: turn.index, diag: diag,
+      timer: setTimeout(function () {
+        if (transcribeWait.id !== id) return;
+        transcribeWait = {};
+        el.record.disabled = false;
+        setStatus('Chấm quá lâu', 'English Lab chưa trả kết quả sau 30 giây. Giữ tab English Lab mở rồi thử lại.' + diag, false);
+      }, 30000)
+    };
+    if (!sendToGas({ type: MESSAGE_TRANSCRIBE, requestId: id, data: payload })) {
+      clearTimeout(transcribeWait.timer);
+      transcribeWait = {};
+      el.record.disabled = false;
+      setStatus('Mất kết nối với English Lab', 'Đóng phòng luyện rồi mở lại từ màn Shadowing.' + diag, false);
+    }
+  }
+
+  // WAV 16 kHz mono 16-bit (Gemini đọc được WAV; mp4 của iPhone thì không chắc) → base64
+  function encodeWav(chunks, rate, target) {
+    var length = 0, offset = 0;
+    chunks.forEach(function (chunk) { length += chunk.length; });
+    var all = new Float32Array(length);
+    chunks.forEach(function (chunk) { all.set(chunk, offset); offset += chunk.length; });
+    var ratio = rate / target, outLength = Math.floor(length / ratio);
+    var buffer = new ArrayBuffer(44 + outLength * 2), view = new DataView(buffer);
+    var text = function (at, value) { for (var k = 0; k < value.length; k++) view.setUint8(at + k, value.charCodeAt(k)); };
+    text(0, 'RIFF'); view.setUint32(4, 36 + outLength * 2, true); text(8, 'WAVE'); text(12, 'fmt ');
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, target, true); view.setUint32(28, target * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+    text(36, 'data'); view.setUint32(40, outLength * 2, true);
+    for (var i = 0; i < outLength; i++) {
+      var from = Math.floor(i * ratio), to = Math.min(length, Math.floor((i + 1) * ratio)), sum = 0;
+      for (var j = from; j < to; j++) sum += all[j];
+      var sample = Math.max(-1, Math.min(1, to > from ? sum / (to - from) : 0));
+      view.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+    }
+    var bytes = new Uint8Array(buffer), binary = '';
+    for (var b = 0; b < bytes.length; b += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(b, b + 0x8000));
+    return btoa(binary);
   }
 
   function startRecognition(retry) {
@@ -351,6 +479,7 @@
       setStatus('Trang chưa chạy qua HTTPS', 'Micro chỉ hoạt động trên kết nối an toàn.', false);
       return;
     }
+    if (useRecorder()) { toggleRecording(); return; }
     if (!SpeechRecognition) {
       setStatus('Trình duyệt chưa hỗ trợ', 'Hãy mở trang này bằng Chrome hoặc Edge phiên bản mới.', false);
       el.record.disabled = true;
@@ -691,6 +820,19 @@
     if (data.session !== session) return;
     if (data.type === MESSAGE_SESSION) {
       startLesson(data.lesson);
+      return;
+    }
+    if (data.type === MESSAGE_TRANSCRIPT) {
+      var wait = transcribeWait;
+      if (!wait.id || data.requestId !== wait.id) return;
+      clearTimeout(wait.timer);
+      transcribeWait = {};
+      el.record.disabled = false;
+      if (wait.index !== currentIndex) return;
+      var spoken = String(data.text || '').replace(/\s+/g, ' ').trim().slice(0, 1000);
+      if (data.error) setStatus('Chưa chấm được', String(data.error).slice(0, 300) + wait.diag, false);
+      else if (!spoken) setStatus('Chưa nghe rõ câu nói', 'AI không nghe ra chữ nào. Đọc to, rõ hơn rồi thử lại.' + wait.diag, false);
+      else showResult(spoken);
       return;
     }
     if (data.type === MESSAGE_PRONUNCIATIONS) {
