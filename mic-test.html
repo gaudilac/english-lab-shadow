@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thử micro — English Lab</title>
+<style>
+  body { margin: 0; padding: 16px; font: 15px/1.5 -apple-system, system-ui, sans-serif; background: #f6f8fd; color: #1f3460; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p { margin: 0 0 12px; color: #56627b; }
+  .modes { display: grid; gap: 8px; margin-bottom: 12px; }
+  .modes label { display: flex; gap: 8px; align-items: center; padding: 10px 12px; border-radius: 14px; background: #fff; }
+  button { width: 100%; min-height: 56px; border: 0; border-radius: 99px; background: #1a6bf0; color: #fff; font-size: 17px; font-weight: 700; box-shadow: 0 4px 0 #1450c2; }
+  button.on { background: #ef4444; box-shadow: 0 4px 0 #b91c1c; }
+  #sum { margin: 14px 0 8px; font-weight: 700; }
+  #log { padding: 10px 12px; border-radius: 14px; background: #fff; font: 12px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; min-height: 120px; }
+</style>
+</head>
+<body>
+  <h1>Thử micro iPhone</h1>
+  <p>Chọn MỘT cách, rồi bấm nút → đọc "I like green apples" → bấm dừng. Làm 3 lần liền. Đổi cách khác thì đóng tab, mở tab mới.</p>
+  <div class="modes">
+    <label><input type="radio" name="m" value="new" checked> 1. Tạo mới mỗi lần (như phòng luyện hiện tại)</label>
+    <label><input type="radio" name="m" value="reuse"> 2. Dùng lại một đối tượng nhận dạng</label>
+    <label><input type="radio" name="m" value="abort"> 3. Tạo mới + huỷ hẳn lượt cũ trước</label>
+  </div>
+  <button id="b" type="button">Bấm để nói</button>
+  <div id="sum"></div>
+  <div id="log"></div>
+<script>
+(function () {
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var logEl = document.getElementById('log'), btn = document.getElementById('b'), sum = document.getElementById('sum');
+  var t0 = Date.now(), turn = 0, ok = 0, active = null, shared = null, last = null;
+  var mode = function () { return document.querySelector('input[name=m]:checked').value; };
+  function log(s) { logEl.textContent = '+' + ((Date.now() - t0) / 1000).toFixed(1) + 's ' + s + '\n' + logEl.textContent; }
+  function wire(rec) {
+    rec.lang = 'en-US'; rec.continuous = false; rec.interimResults = true; rec.maxAlternatives = 1;
+    ['start', 'audiostart', 'soundstart', 'speechstart', 'speechend', 'soundend', 'audioend', 'nomatch'].forEach(function (n) {
+      rec['on' + n] = function () { log('L' + rec.turn + ' ' + n); };
+    });
+    rec.onresult = function (e) {
+      var r = e.results[e.results.length - 1];
+      log('L' + rec.turn + ' result' + (r.isFinal ? ' FINAL' : '') + ': ' + r[0].transcript);
+      if (r.isFinal && !rec.got) { rec.got = true; ok++; }
+    };
+    rec.onerror = function (e) { log('L' + rec.turn + ' ERROR ' + e.error); };
+    rec.onend = function () { log('L' + rec.turn + ' end'); rec.ended = true; if (active === rec) { active = null; done(rec); } };
+  }
+  function done(rec) {
+    btn.className = ''; btn.textContent = 'Bấm để nói';
+    sum.textContent = 'Cách ' + mode() + ': ' + ok + ' / ' + turn + ' lần nghe được chữ';
+  }
+  btn.onclick = function () {
+    if (!SR) { log('Trình duyệt không có SpeechRecognition'); return; }
+    if (active) { log('L' + active.turn + ' → stop()'); try { active.stop(); } catch (e) { log('stop lỗi ' + e.message); } return; }
+    turn++;
+    var m = mode(), rec;
+    if (m === 'reuse') {
+      if (!shared) { shared = new SR(); wire(shared); }
+      rec = shared;
+    } else {
+      if (m === 'abort' && last && !last.ended) { log('L' + last.turn + ' → abort() (chưa thấy end)'); try { last.abort(); } catch (e) {} }
+      rec = new SR(); wire(rec);
+    }
+    rec.turn = turn; rec.got = false; rec.ended = false;
+    if (last && last !== rec) log('L' + last.turn + (last.ended ? ' đã end' : ' CHƯA end') + ' lúc mở L' + turn);
+    last = rec; active = rec;
+    btn.className = 'on'; btn.textContent = 'Dừng (lượt ' + turn + ')';
+    try { rec.start(); log('L' + turn + ' start() cách ' + m); }
+    catch (e) { log('L' + turn + ' start() lỗi: ' + e.message); active = null; done(rec); }
+  };
+  log(navigator.userAgent);
+}());
+</script>
+</body>
+</html>
