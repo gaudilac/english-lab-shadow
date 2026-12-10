@@ -139,7 +139,7 @@
         t: line && line.t != null && isFinite(Number(line.t)) ? Math.max(0, Number(line.t)) : null,
         end: line && line.end != null && isFinite(Number(line.end)) ? Math.max(0, Number(line.end)) : null
       };
-    }).filter(function (line) { return words(line.text).length >= 2; });
+    }).filter(function (line) { return words(line.text).length >= 1; });   // phần Nói của chặng học gửi từng từ đơn
     if (!lines.length) return null;
     var videoId = /^[A-Za-z0-9_-]{11}$/.test(String(raw.videoId || '')) ? String(raw.videoId) : '';
     var pronunciationMap = {};
