@@ -63,6 +63,8 @@ h1, h2 { letter-spacing: -.025em; }
 .script-card { margin-top: 16px; padding: 22px 20px 18px; border-radius: 24px; background: var(--surface); box-shadow: var(--lift); }
 .eyebrow { margin: 0; color: var(--ink-3); font-size: 13px; font-weight: 600; }
 .script-card h1 { margin: 8px 0 8px; font-size: clamp(24px, 6.4vw, 32px); font-weight: 700; line-height: 1.28; }
+.ipa-line { margin: 0 0 8px; color: var(--primary-ink); font-size: 15.5px; line-height: 1.55; word-break: break-word; }
+.ipa-line.loading { opacity: .7; }
 .translation { margin: 0 0 14px; color: var(--ink-2); font-size: 14.5px; }
 .text-button { display: inline-flex; align-items: center; gap: 7px; padding: 8px 14px; border: 0; border-radius: 99px; background: var(--tint-blue); color: var(--primary-ink); font-size: 14px; font-weight: 700; cursor: pointer; }
 .text-button svg { width: 18px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
@@ -77,6 +79,7 @@ h1, h2 { letter-spacing: -.025em; }
 .auto-advance-toggle input:checked + span { border-color: var(--primary); background: var(--primary); }
 .auto-advance-toggle input:checked + span::after { transform: translateY(-1px) rotate(-45deg) scale(1); }
 .auto-advance-toggle:has(input:focus-visible) { outline: 3px solid var(--primary-line); outline-offset: 2px; }
+.script-card.blind .ipa-line { visibility: hidden; }
 .script-card.blind h1 { color: transparent; text-shadow: 0 0 13px rgba(31, 52, 96, .45); user-select: none; }
 :root[data-theme="dark"] .script-card.blind h1 { text-shadow: 0 0 13px rgba(238, 242, 251, .45); }
 
