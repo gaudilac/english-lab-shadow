@@ -62,6 +62,7 @@
     videoStage: document.getElementById('videoStage'),
     target: document.getElementById('targetText'),
     translation: document.getElementById('translationText'),
+    ipa: document.getElementById('ipaText'),
     scriptCard: document.querySelector('.script-card'),
     sample: document.getElementById('sampleButton'),
     sampleLabel: document.getElementById('sampleLabel'),
@@ -246,24 +247,51 @@
     window.speechSynthesis.speak(utterance);
   }
 
+  // GAS tra tối đa 16 từ mỗi lượt → câu dài được chia thành nhiều lô
+  function lookupWords(list) {
+    var missing = [];
+    list.forEach(function (word) {
+      if (/^[a-z][a-z'-]{0,39}$/.test(word) && !requestedWords[word] && missing.indexOf(word) === -1) missing.push(word);
+    });
+    for (var i = 0; i < missing.length; i += 16) {
+      var batch = missing.slice(i, i + 16);
+      batch.forEach(function (word) { requestedWords[word] = 'pending'; });
+      pronunciationRequest++;
+      var requestId = String(pronunciationRequest);
+      pronunciationBatches[requestId] = batch;
+      if (!sendToGas({ type: MESSAGE_LOOKUP, requestId: requestId, words: batch })) {
+        batch.forEach(function (word) { requestedWords[word] = 'done'; });
+      }
+    }
+  }
+
   function requestMissingPronunciations(segments) {
     var missing = [];
     segments.filter(function (segment) { return !segment.correct; }).forEach(function (segment) {
       segment.words.forEach(function (word) {
         var pronunciation = pronunciations[word];
-        if ((!pronunciation || !pronunciation.ipa || !pronunciation.audio) &&
-            !requestedWords[word] && missing.indexOf(word) === -1) missing.push(word);
+        if (!pronunciation || !pronunciation.ipa || !pronunciation.audio) missing.push(word);
       });
     });
-    missing = missing.slice(0, 16);
-    if (!missing.length) return;
-    missing.forEach(function (word) { requestedWords[word] = 'pending'; });
-    pronunciationRequest++;
-    var requestId = String(pronunciationRequest);
-    pronunciationBatches[requestId] = missing;
-    if (!sendToGas({ type: MESSAGE_LOOKUP, requestId: requestId, words: missing })) {
-      missing.forEach(function (word) { requestedWords[word] = 'done'; });
-    }
+    lookupWords(missing);
+  }
+
+  // Một dòng IPA cho cả câu đang đọc; từ chưa tra xong hiện "…", tra không ra thì giữ nguyên chữ
+  function renderIpa() {
+    var line = currentLine();
+    var list = line ? words(line.text) : [];
+    lookupWords(list.filter(function (word) { return !(pronunciations[word] && pronunciations[word].ipa); }));
+    var waiting = false, ai = false;
+    var parts = list.map(function (word) {
+      var entry = pronunciations[word];
+      if (entry && entry.ipa) { if (entry.source === 'ai') ai = true; return stripIpa(entry.ipa); }
+      if (requestedWords[word] === 'pending') { waiting = true; return '…'; }
+      return word;
+    });
+    el.ipa.hidden = !parts.length;
+    el.ipa.textContent = parts.length ? '/' + parts.join(' ') + '/' : '';
+    el.ipa.classList.toggle('loading', waiting);
+    el.ipa.title = ai ? 'Có từ dùng IPA tham khảo do AI bổ sung' : '';
   }
 
   function renderWords(result) {
@@ -647,6 +675,7 @@
     el.target.textContent = line.text;
     el.translation.textContent = line.vi;
     el.translation.hidden = !line.vi;
+    renderIpa();
     el.previous.disabled = currentIndex === 0;
     el.next.textContent = currentIndex >= lesson.lines.length - 1 ? 'Kết thúc phiên →' : 'Câu sau →';
     el.scriptCard.classList.toggle('blind', hiddenText);
@@ -849,6 +878,7 @@
           source: String(item.source || 'dictionary').slice(0, 30)
         };
       });
+      if (lesson) renderIpa();
       if (results[currentIndex] && !el.result.hidden) renderResult(results[currentIndex]);
       return;
     }
